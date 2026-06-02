@@ -35,8 +35,8 @@ const messaging = admin.messaging();
 //  GEOFENCES
 // ─────────────────────────────────────────────
 const FENCES = {
-  office: { id: 'office', name: 'GameTruck Office', lat: 37.5521,  lng: -77.4837,  radius: 200 },
-  depot:  { id: 'depot',  name: 'Depot',            lat: 37.64559, lng: -77.46363, radius: 200 }
+  office: { id: 'office', name: 'GameTruck Office', lat: 37.5521,  lng: -77.4837,  radius: 500 },
+  depot:  { id: 'depot',  name: 'Depot',            lat: 37.64559, lng: -77.46363, radius: 300 }
 };
 
 function haversine(lat1, lon1, lat2, lon2) {
@@ -52,7 +52,7 @@ function haversine(lat1, lon1, lat2, lon2) {
 // ─────────────────────────────────────────────
 //  SEND FCM NOTIFICATION
 // ─────────────────────────────────────────────
-async function sendNotification(token, title, body, tag) {
+async function sendNotification(token, title, body, tag, throwOnError = false) {
   try {
     await messaging.send({
       token,
@@ -73,7 +73,8 @@ async function sendNotification(token, title, body, tag) {
     console.log(`✅ Notification sent [${tag}] to ${token.substring(0,20)}...`);
     return true;
   } catch(e) {
-    console.error('❌ FCM send failed:', e.message);
+    console.error('❌ FCM send failed:', e.message, '| token prefix:', token ? token.substring(0,20) : 'null/undefined');
+    if (throwOnError) throw e;
     return false;
   }
 }
@@ -173,6 +174,27 @@ async function processLocationUpdate(employeeId, lat, lng, fcmToken) {
 // Health check
 app.get('/', (req, res) => res.json({ status: 'GameTruck Fleet Server running ✅' }));
 
+// Debug — check what's stored for an employee (safe: only shows token prefix)
+app.get('/debug/:employeeId', async (req, res) => {
+  try {
+    const doc = await db.collection('employees').doc(req.params.employeeId).get();
+    if (!doc.exists) return res.json({ exists: false });
+    const d = doc.data();
+    res.json({
+      exists: true,
+      shiftState: d.shiftState,
+      hasToken: !!d.fcmToken,
+      tokenPrefix: d.fcmToken ? d.fcmToken.substring(0, 30) + '...' : null,
+      tokenLength: d.fcmToken ? d.fcmToken.length : 0,
+      registeredAt: d.registeredAt,
+      lastSeen: d.lastSeen,
+      insideMap: d.insideMap
+    });
+  } catch(e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // Employee registers their FCM token on login
 app.post('/register', async (req, res) => {
   const { employeeId, email, fcmToken } = req.body;
@@ -186,6 +208,7 @@ app.post('/register', async (req, res) => {
       clockedInAt: null,
       insideMap: {}
     }, { merge: true });
+    console.log(`✅ Registered FCM token for ${employeeId} (${email})`);
     res.json({ success: true });
   } catch(e) {
     res.status(500).json({ error: e.message });
@@ -204,6 +227,54 @@ app.post('/location', async (req, res) => {
   } catch(e) {
     console.error('Location update error:', e);
     res.status(500).json({ error: e.message });
+  }
+});
+
+// ── TEST: simulate geofence arrival or departure ─────────────────
+// Forces a state transition without the employee physically moving.
+// Body: { employeeId, fenceId: 'office'|'depot', action: 'arrive'|'depart' }
+app.post('/test-geofence', async (req, res) => {
+  const { employeeId, fenceId, action } = req.body;
+  if (!employeeId || !fenceId || !action) {
+    return res.status(400).json({ error: 'Missing employeeId, fenceId, or action' });
+  }
+  const fence = FENCES[fenceId];
+  if (!fence) return res.status(400).json({ error: 'Unknown fenceId — use office or depot' });
+
+  try {
+    const empDoc = await db.collection('employees').doc(employeeId).get();
+    if (!empDoc.exists) return res.status(404).json({ error: 'Employee not registered — open the app first' });
+    const { fcmToken } = empDoc.data();
+    if (!fcmToken) return res.status(400).json({ error: 'No FCM token on file for this employee' });
+
+    // Set insideMap so the desired transition fires on the next call:
+    //   arrive → pretend was outside, use exact fence coords (now inside)
+    //   depart → pretend was inside, use a point 2× radius away (now outside)
+    const outsideOffset = (fence.radius * 2 + 100) / 111320; // degrees of lat
+    const testLat = action === 'arrive' ? fence.lat : fence.lat + outsideOffset;
+    const testLng = fence.lng;
+
+    await db.collection('employees').doc(employeeId).set({
+      insideMap: { [fenceId]: action === 'arrive' ? false : true }
+    }, { merge: true });
+
+    // Validate token works before running geofence logic
+    await sendNotification(
+      fcmToken,
+      action === 'arrive' ? `📍 Arrived at ${fence.name}` : `🚗 Left ${fence.name}`,
+      action === 'arrive' ? 'Tap to clock in for your shift.' : 'Shift update from simulator.',
+      `test-${fenceId}-${action}`,
+      true // throw on error so bad tokens surface immediately
+    );
+
+    const result = await processLocationUpdate(employeeId, testLat, testLng, fcmToken);
+    res.json({ success: true, simulated: action, fence: fenceId, ...result });
+  } catch(e) {
+    console.error('Test geofence error:', e);
+    const msg = e.message.includes('pattern') || e.message.includes('token') || e.message.includes('registration')
+      ? 'FCM token is invalid or expired — sign out, close the app completely, reopen and sign in again to get a fresh token.'
+      : e.message;
+    res.status(500).json({ error: msg });
   }
 });
 
