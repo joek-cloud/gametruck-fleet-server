@@ -258,15 +258,6 @@ app.post('/test-geofence', async (req, res) => {
       insideMap: { [fenceId]: action === 'arrive' ? false : true }
     }, { merge: true });
 
-    // Validate token works before running geofence logic
-    await sendNotification(
-      fcmToken,
-      action === 'arrive' ? `📍 Arrived at ${fence.name}` : `🚗 Left ${fence.name}`,
-      action === 'arrive' ? 'Tap to clock in for your shift.' : 'Shift update from simulator.',
-      `test-${fenceId}-${action}`,
-      true // throw on error so bad tokens surface immediately
-    );
-
     const result = await processLocationUpdate(employeeId, testLat, testLng, fcmToken);
     res.json({ success: true, simulated: action, fence: fenceId, ...result });
   } catch(e) {
@@ -285,7 +276,8 @@ app.post('/shift-reset', async (req, res) => {
   try {
     await db.collection('employees').doc(employeeId).set({
       shiftState: 'IDLE',
-      clockedInAt: null
+      clockedInAt: null,
+      insideMap: {}
     }, { merge: true });
     res.json({ success: true });
   } catch(e) {
